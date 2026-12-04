@@ -1,0 +1,25 @@
+name: BeatVibe
+options:
+  bundleIdPrefix: com.eblanmax
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  BeatVibe:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.eblanmax.beatvibe
+        PRODUCT_NAME: BeatVibe
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+    info:
+      path: App/Info.plist
+      properties:
+        UIBackgroundModes: [audio]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        INFOPLIST_FILE: App/Info.plist
