@@ -116,7 +116,12 @@ struct DeckCard: View {
                     end: deck.youtubeEndInt,
                     loop: deck.appliedLoop,
                     volume: deck.volume,
-                    isPlaying: $deck.isPlaying
+                    isPlaying: $deck.isPlaying,
+                    onReady: { deck.errorMessage = nil },
+                    onError: { _, message in
+                        deck.errorMessage = message
+                        deck.isPlaying = false
+                    }
                 )
                 .frame(height: 180)
                 .cornerRadius(12)
