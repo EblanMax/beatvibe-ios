@@ -31,8 +31,14 @@ final class Deck: ObservableObject, Identifiable {
     @Published var youtubeStartHint: Int = 0
     @Published var errorMessage: String? = nil
     @Published var level: Float = 0
-    /// Bump to force YouTube reload after apply
+    /// Bump to recreate the YouTube page (new video / after sign-in)
     @Published var youtubeReloadToken: Int = 0
+    /// Bump to re-apply the A-B range to the already loaded YouTube page and seek to start
+    @Published var youtubeApplyToken: Int = 0
+    /// nil = unknown, true/false = what the m.youtube page reports
+    @Published var youtubeSignedIn: Bool? = nil
+    /// iOS WebKit ignores <video>.volume; false once we detect that
+    @Published var youtubeVolumeSupported: Bool = true
 
     private var localPlayer: AVAudioPlayer?
     private var abTimer: Timer?
@@ -120,6 +126,8 @@ final class Deck: ObservableObject, Identifiable {
         source = .youtube
         fileName = "YouTube: \(parsed.id)"
         errorMessage = nil
+        youtubeSignedIn = nil
+        youtubeVolumeSupported = true
         youtubeReloadToken &+= 1
         isPlaying = true
     }
@@ -176,7 +184,8 @@ final class Deck: ObservableObject, Identifiable {
                 startABTimer()
             }
         } else if source == .youtube {
-            youtubeReloadToken &+= 1
+            // Same page, no reload: the injected script re-reads the range and seeks to the start.
+            youtubeApplyToken &+= 1
             isPlaying = true
         }
     }

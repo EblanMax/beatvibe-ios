@@ -134,35 +134,41 @@ struct DeckCard: View {
                     end: deck.youtubeEndInt,
                     loop: deck.appliedLoop,
                     volume: deck.volume,
+                    applyToken: deck.youtubeApplyToken,
                     isPlaying: $deck.isPlaying,
                     onReady: {
-                        if deck.errorMessage != YouTubeWeb.signInMessage {
+                        if deck.errorMessage == YouTubeWeb.signInMessage
+                            || deck.errorMessage == YouTubeWeb.noVideoMessage
+                            || deck.errorMessage == YouTubeWeb.loadFailedMessage {
                             deck.errorMessage = nil
                         }
                     },
-                    onError: { _, message in
+                    onProblem: { message in
                         deck.errorMessage = message
-                        if message == YouTubeWeb.signInMessage { return }
-                        deck.isPlaying = false
                     },
-                    onOpenURL: { onSignIn($0) },
-                    onSignInRequired: {
-                        deck.errorMessage = YouTubeWeb.signInMessage
-                        deck.isPlaying = false
-                    }
+                    onAuth: { signedIn in
+                        deck.youtubeSignedIn = signedIn
+                    },
+                    onVolumeSupport: { supported in
+                        deck.youtubeVolumeSupported = supported
+                    },
+                    onOpenURL: { onSignIn($0) }
                 )
-                .frame(height: 180)
+                .frame(height: 240)
                 .cornerRadius(12)
                 .id("yt-\(id)-\(deck.youtubeReloadToken)")
 
-                Button {
-                    onSignIn(YouTubeWeb.signInURL)
-                } label: {
-                    Label("Войти в YouTube", systemImage: "person.crop.circle")
-                        .frame(maxWidth: .infinity)
+                if deck.youtubeSignedIn != true {
+                    Button {
+                        onSignIn(YouTubeWeb.signInURL)
+                    } label: {
+                        Label("Войти в YouTube", systemImage: "person.crop.circle")
+                            .font(.footnote)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
                 }
-                .buttonStyle(.bordered)
-                .tint(.red)
             }
 
             HStack(spacing: 10) {
@@ -213,6 +219,12 @@ struct DeckCard: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                 Slider(value: $deck.volume, in: 0...1)
+                    .disabled(deck.source == .youtube && !deck.youtubeVolumeSupported)
+            }
+            if deck.source == .youtube && !deck.youtubeVolumeSupported {
+                Text("На iPhone громкость YouTube меняется только кнопками громкости телефона.")
+                    .font(.caption2).foregroundColor(.white.opacity(0.55))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .foregroundColor(.white)

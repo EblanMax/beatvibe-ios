@@ -1,18 +1,23 @@
 import UIKit
 import WebKit
 
-/// Shared WebKit state for the YouTube player and the in-app sign-in sheet.
+/// Shared WebKit state for the YouTube pages and the in-app sign-in sheet.
+/// Everything uses the persistent default data store + one process pool, so the
+/// Google/YouTube login cookies are first-party and shared between decks and the sheet.
 enum YouTubeWeb {
-    static let embedOrigin = "https://com.eblanmax.beatvibe"
-    static let embedOriginURL = URL(string: embedOrigin)!
     static let processPool = WKProcessPool()
     static let dataStore = WKWebsiteDataStore.default()
 
     static let signInMessage = "YouTube просит войти: нажми «Войти в YouTube»"
-    static let ownerBlockedMessage = "Владелец запретил встраивание этого видео"
+    static let loadFailedMessage = "Не удалось загрузить YouTube. Проверь интернет и ссылку."
+    static let noVideoMessage = "Видео не появилось на странице. Проверь ссылку или войди в YouTube."
 
     static var signInURL: URL {
         URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https://www.youtube.com/")!
+    }
+
+    static func watchURL(id: String) -> URL {
+        URL(string: "https://m.youtube.com/watch?v=\(id)")!
     }
 
     static var safariUserAgent: String {
@@ -39,14 +44,14 @@ enum YouTubeWeb {
         web.isOpaque = false
     }
 
-    /// Google / YouTube sign-in, consent, and support pages that must not replace the player.
+    /// Google sign-in / account / support pages: these open in the sign-in sheet,
+    /// never inside the small player view.
     static func isAccountOrSupportURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased()
         let path = url.absoluteString.lowercased()
         if host.contains("accounts.google.") || host.contains("accounts.youtube.") { return true }
         if host.contains("myaccount.google.") { return true }
         if host.contains("support.google.") { return true }
-        if host.contains("consent.google.") || host.contains("consent.youtube.") { return true }
         if host.contains("oauth2.googleapis.com") { return true }
         if host.hasSuffix("google.com") || host.hasSuffix("google.ru") {
             if path.contains("servicelogin") || path.contains("/signin") || path.contains("identifier") { return true }
@@ -56,6 +61,13 @@ enum YouTubeWeb {
             if path.contains("/signin") || path.contains("osclogin") { return true }
         }
         return false
+    }
+
+    static func isYouTubeHost(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        return host == "youtube.com" || host.hasSuffix(".youtube.com")
+            || host == "youtu.be" || host.hasSuffix(".youtube-nocookie.com")
+            || host.contains("consent.google.") || host.contains("consent.youtube.")
     }
 
     static func isHTTPURL(_ url: URL) -> Bool {
