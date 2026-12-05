@@ -33,17 +33,19 @@ struct ContentView: View {
 
                     DeckCard(
                         deck: engine.deck1,
+                        analyse: engine.ytAnalyse,
                         onPickFile: { pickingDeck = 1 },
                         onSignIn: { signIn = SignInPage(url: $0) }
                     )
                     DeckCard(
                         deck: engine.deck2,
+                        analyse: engine.ytAnalyse,
                         onPickFile: { pickingDeck = 2 },
                         onSignIn: { signIn = SignInPage(url: $0) }
                     )
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Вибрация (только локальные файлы)")
+                        Text("Вибрация")
                             .font(.headline).foregroundColor(.white)
                         Toggle("Вибрация в такт", isOn: $engine.vibrateOn)
                         HStack {
@@ -52,8 +54,35 @@ struct ContentView: View {
                                 .fixedSize()
                             Slider(value: $engine.sensitivity, in: 0...1)
                         }
-                        Text("YouTube не даёт уровень звука приложениям — вибрация в такт работает для файлов с телефона.")
+                        Button {
+                            engine.testVibration()
+                        } label: {
+                            Label("Тест вибрации", systemImage: "iphone.radiowaves.left.and.right")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        if let st = engine.hapticStatus {
+                            Text(st).font(.caption2).foregroundColor(.white.opacity(0.7))
+                        }
+
+                        Divider().background(Color.white.opacity(0.3))
+                        Toggle("YouTube: вибрация по звуку", isOn: $engine.ytAnalyse)
+                        Text("Если звук YouTube пропадает или не играет в фоне — выключи: тогда вибрация пойдёт по темпу (BPM).")
                             .font(.caption2).foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Text("Темп \(Int(engine.bpm)) BPM")
+                                .lineLimit(1)
+                                .fixedSize()
+                            Stepper("", value: $engine.bpm, in: 40...240, step: 1)
+                                .labelsHidden()
+                            Button("Тап") { engine.tapTempo() }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.purple)
+                        }
+                        Text("Темп нужен, когда звук YouTube нельзя проанализировать. Тапай «Тап» в такт 4+ раза — подстроится темп и долю.")
+                            .font(.caption2).foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .foregroundColor(.white)
                     .padding()
@@ -91,6 +120,7 @@ struct ContentView: View {
 
 struct DeckCard: View {
     @ObservedObject var deck: Deck
+    var analyse: Bool
     var onPickFile: () -> Void
     var onSignIn: (URL) -> Void
 
@@ -129,6 +159,8 @@ struct DeckCard: View {
 
             if let id = deck.youtubeId, deck.source == .youtube {
                 YouTubePlayerView(
+                    deck: deck,
+                    analyse: analyse && !deck.ytAnalyseBroken,
                     videoId: id,
                     start: deck.youtubeStartInt,
                     end: deck.youtubeEndInt,
@@ -157,6 +189,10 @@ struct DeckCard: View {
                 .frame(height: 240)
                 .cornerRadius(12)
                 .id("yt-\(id)-\(deck.youtubeReloadToken)")
+
+                Text(vibeModeText)
+                    .font(.caption2).foregroundColor(.white.opacity(0.6))
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if deck.youtubeSignedIn != true {
                     Button {
@@ -231,6 +267,16 @@ struct DeckCard: View {
         .padding(14)
         .background(Color.white.opacity(0.1))
         .cornerRadius(16)
+    }
+
+    private var vibeModeText: String {
+        if !analyse { return "Вибрация: по темпу (BPM)" }
+        if deck.ytAnalyseBroken { return "Вибрация: iOS не дал услышать звук страницы — по темпу (BPM)" }
+        switch deck.ytAnalyserOK {
+        case .some(true): return "Вибрация: по звуку видео"
+        case .some(false): return "Вибрация: звук недоступен — по темпу (BPM)"
+        case .none: return "Вибрация: подключаюсь к звуку… (пока по темпу)"
+        }
     }
 
     private var sourceLabel: String {

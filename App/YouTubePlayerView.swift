@@ -6,6 +6,8 @@ import WebKit
 /// <video> element with injected JavaScript. No embed/IFrame, no extraction:
 /// the user's own YouTube session (cookies) applies because the page is first-party.
 struct YouTubePlayerView: UIViewRepresentable {
+    let deck: Deck
+    let analyse: Bool
     let videoId: String
     let start: Int
     let end: Int?
@@ -22,10 +24,18 @@ struct YouTubePlayerView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> WKWebView {
-        let config = YouTubeWeb.makeConfiguration()
-        config.userContentController.add(context.coordinator, name: "ytBridge")
+        let config = YouTubeWeb.makeConfiguration(deckId: deck.id)
+        config.userContentController.add(WeakBridge(context.coordinator), name: "ytBridge")
         config.userContentController.addUserScript(WKUserScript(
-            source: Self.bootScript(id: videoId, start: start, end: end, loop: loop, volume: volume),
+            source: Self.visibilityShim,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        let resume = deck.resumeAt
+        deck.resumeAt = 0
+        config.userContentController.addUserScript(WKUserScript(
+            source: Self.bootScript(id: videoId, start: start, end: end, loop: loop, volume: volume,
+                                    analyse: analyse, resumeAt: resume),
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
@@ -37,6 +47,7 @@ struct YouTubePlayerView: UIViewRepresentable {
         web.scrollView.isScrollEnabled = true
         web.scrollView.bounces = false
         context.coordinator.webView = web
+        deck.ytController = context.coordinator
         context.coordinator.load(in: web)
         return web
     }
@@ -62,10 +73,40 @@ struct YouTubePlayerView: UIViewRepresentable {
         web.configuration.userContentController.removeScriptMessageHandler(forName: "ytBridge")
     }
 
-    static func bootScript(id: String, start: Int, end: Int?, loop: Bool, volume: Double) -> String {
-        let boot = "window.__bvBoot = {id:'\(id)',start:\(start),end:\(end ?? 0),loop:\(loop ? "true" : "false"),volume:\(String(format: "%.3f", volume))};\n"
+    static func bootScript(id: String, start: Int, end: Int?, loop: Bool, volume: Double,
+                           analyse: Bool, resumeAt: Double) -> String {
+        let boot = "window.__bvBoot = {id:'\(id)',start:\(start),end:\(end ?? 0),loop:\(loop ? "true" : "false"),volume:\(String(format: "%.3f", volume)),analyse:\(analyse ? "true" : "false"),resumeAt:\(String(format: "%.2f", resumeAt))};\n"
         return boot + pageScript
     }
+
+    /// Runs before YouTube's own scripts: the page always believes it is visible,
+    /// so it does not pause itself on visibilitychange/pagehide when the app is in background.
+    static let visibilityShim = #"""
+    (function() {
+      if (window.__bvVis) return;
+      window.__bvVis = true;
+      function def(o, k, v) {
+        try { Object.defineProperty(o, k, { configurable: true, get: function() { return v; } }); } catch (e) {}
+      }
+      def(Document.prototype, 'hidden', false);
+      def(Document.prototype, 'webkitHidden', false);
+      def(Document.prototype, 'visibilityState', 'visible');
+      def(Document.prototype, 'webkitVisibilityState', 'visible');
+      def(document, 'hidden', false);
+      def(document, 'visibilityState', 'visible');
+      try { Document.prototype.hasFocus = function() { return true; }; } catch (e) {}
+      var types = ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze', 'blur'];
+      function block(e) {
+        if (e.target === window || e.target === document) {
+          e.stopImmediatePropagation();
+        }
+      }
+      types.forEach(function(t) {
+        try { window.addEventListener(t, block, true); } catch (e) {}
+        try { document.addEventListener(t, block, true); } catch (e) {}
+      });
+    })();
+    """#
 
     // MARK: - Injected page script
 
@@ -82,8 +123,17 @@ struct YouTubePlayerView: UIViewRepresentable {
         end: boot.end || 0,
         loop: !!boot.loop,
         volume: (typeof boot.volume === 'number') ? boot.volume : 1,
-        startDone: false
+        startDone: false,
+        analyse: !!boot.analyse,
+        resumeAt: boot.resumeAt || 0
       };
+      // Intended state: true after our «Играть», false after our «Пауза» / user pause on the page.
+      var want = false;
+      var bg = false;
+      var lastTouch = 0;
+      var resumeTimes = [];
+      var resumePending = false;
+      var contention = false;
       var cur = null;
       var lastSig = '';
       var lastAuth = 'x';
@@ -173,7 +223,9 @@ struct YouTubePlayerView: UIViewRepresentable {
         var s = cfg.start || 0;
         if (!cfg.startDone && v.readyState >= 1) {
           cfg.startDone = true;
-          if (s > 0 && v.currentTime < s - 0.5) { try { v.currentTime = s; } catch (e) {} }
+          var target = cfg.resumeAt > 0 ? cfg.resumeAt : s;
+          cfg.resumeAt = 0;
+          if (target > 0 && Math.abs(v.currentTime - target) > 0.5) { try { v.currentTime = target; } catch (e) {} }
           return;
         }
         if (v.paused) return;
@@ -185,6 +237,7 @@ struct YouTubePlayerView: UIViewRepresentable {
           if (cfg.loop) {
             try { v.currentTime = s; } catch (x) {}
           } else if (hasRange) {
+            want = false;
             try { v.pause(); } catch (x) {}
           }
         }
@@ -195,6 +248,8 @@ struct YouTubePlayerView: UIViewRepresentable {
         if (!v) return;
         var d = isFinite(v.duration) ? v.duration : 0;
         var o = { type: 'state', playing: (!v.paused && !v.ended), t: v.currentTime || 0, d: d };
+        // A pause we did not ask for is being auto-resumed: do not flip the app's button to «Играть».
+        if (!o.playing && want && !contention && !v.ended && onTarget() && !isAd()) return;
         var sig = o.playing + '|' + Math.floor(o.t) + '|' + Math.floor(d);
         if (force || sig !== lastSig) { lastSig = sig; post(o); }
       }
@@ -207,17 +262,129 @@ struct YouTubePlayerView: UIViewRepresentable {
           v.setAttribute('webkit-playsinline', '');
         } catch (e) {}
         v.addEventListener('timeupdate', function() { enforce(); report(false); });
-        v.addEventListener('play', function() { report(true); });
-        v.addEventListener('playing', function() { report(true); });
-        v.addEventListener('pause', function() { report(true); });
+        v.addEventListener('play', function() { resumeAudio(); report(true); });
+        v.addEventListener('playing', function() { resumeAudio(); hookAudio(v); report(true); });
+        v.addEventListener('pause', function() { onPaused(v); report(true); });
         v.addEventListener('ended', function() {
           if (cfg.loop && onTarget() && !isAd()) {
             try { v.currentTime = cfg.start || 0; } catch (e) {}
             tryPlay();
+          } else if (onTarget() && !isAd()) {
+            want = false;
           }
           report(true);
         });
         v.addEventListener('loadedmetadata', function() { enforce(); });
+      }
+
+      // ---------- Auto-resume of pauses we did not ask for (background, other deck, iOS) ----------
+      function onPaused(v) {
+        if (v !== cur || !want || v.ended || !onTarget() || isAd()) return;
+        if (!bg && Date.now() - lastTouch < 1500) { want = false; return; } // user tapped YouTube's own pause
+        scheduleResume(false);
+      }
+      function scheduleResume(fromBg) {
+        if (contention || resumePending) return;
+        if (!fromBg) {
+          var now = Date.now();
+          resumeTimes = resumeTimes.filter(function(t) { return now - t < 15000; });
+          if (resumeTimes.length >= 5) {
+            contention = true;
+            post({ type: 'contention' });
+            report(true);
+            return;
+          }
+          resumeTimes.push(now);
+        }
+        resumePending = true;
+        setTimeout(function() {
+          resumePending = false;
+          if (want && cur && cur.paused && !cur.ended) { resumeAudio(); tryPlay(); }
+        }, bg ? 250 : 600);
+      }
+      document.addEventListener('touchstart', function(e) { if (!e.isTrusted) return; lastTouch = Date.now(); resumeAudio(); }, true);
+      document.addEventListener('click', function(e) { if (!e.isTrusted) return; lastTouch = Date.now(); resumeAudio(); if (cur) hookAudio(cur); }, true);
+
+      // ---------- Web Audio beat analyser ----------
+      // <video> -> MediaElementSource -> destination (sound) and -> lowpass 160Hz -> ScriptProcessor (levels).
+      // Hooked only when the AudioContext is already running, otherwise the sound would go silent.
+      var AC = window.AudioContext || window.webkitAudioContext;
+      var actx = null, lp = null, sp = null, sink = null, hookedSrc = null;
+      var audioState = (cfg.analyse && AC) ? 'pending' : 'off';
+      var zeroRun = 0, notRunningSince = 0, okPosted = false;
+
+      function resumeAudio() {
+        if (actx && actx.state !== 'running') {
+          try { var p = actx.resume(); if (p && p.catch) p.catch(function() {}); } catch (e) {}
+        }
+      }
+      function failAudio(reason) {
+        if (audioState === 'failed' || audioState === 'off') return;
+        var wasHooked = !!hookedSrc;
+        audioState = 'failed';
+        post({ type: 'analyser', ok: false, reason: reason, hooked: wasHooked });
+      }
+      function ensureCtx() {
+        if (audioState === 'off' || audioState === 'failed') return null;
+        if (!actx) {
+          try {
+            actx = new AC();
+            actx.onstatechange = function() { if (actx.state !== 'running' && hookedSrc) resumeAudio(); };
+          } catch (e) { failAudio('noctx'); return null; }
+        }
+        resumeAudio();
+        return actx;
+      }
+      function onProc(e) {
+        var d = e.inputBuffer.getChannelData(0);
+        var sum = 0, mx = 0;
+        for (var i = 0; i < d.length; i++) {
+          var x = d[i]; sum += x * x;
+          var a = x < 0 ? -x : x; if (a > mx) mx = a;
+        }
+        var rms = Math.sqrt(sum / d.length);
+        var v = cur;
+        var playing = v && !v.paused && !v.ended && !v.muted && v.readyState >= 3;
+        if (!playing) return;
+        if (!isAd()) {
+          if (mx < 1e-6) {
+            zeroRun += d.length / (e.inputBuffer.sampleRate || 44100);
+            if (zeroRun > 3.5 && audioState === 'on') failAudio('silent');
+          } else {
+            zeroRun = 0;
+            if (!okPosted && audioState === 'on') { okPosted = true; post({ type: 'analyser', ok: true }); }
+          }
+        }
+        if (audioState === 'on') post({ type: 'lvl', v: Math.min(1, rms * 3) });
+      }
+      function hookAudio(v) {
+        if (audioState === 'off' || audioState === 'failed' || !v) return;
+        if (v.__bvSrc) return;
+        var c = ensureCtx();
+        if (!c) return;
+        if (c.state !== 'running') {
+          if (!notRunningSince) notRunningSince = Date.now();
+          else if (Date.now() - notRunningSince > 8000 && !v.paused) failAudio('ctx');
+          return;
+        }
+        try {
+          if (!lp) {
+            lp = c.createBiquadFilter();
+            lp.type = 'lowpass'; lp.frequency.value = 160; lp.Q.value = 0.8;
+            sp = c.createScriptProcessor(1024, 1, 1);
+            sink = c.createGain(); sink.gain.value = 0;
+            lp.connect(sp); sp.connect(sink); sink.connect(c.destination);
+            sp.onaudioprocess = onProc;
+          }
+          var src = c.createMediaElementSource(v);
+          v.__bvSrc = src;
+          src.connect(c.destination);
+          src.connect(lp);
+          if (hookedSrc && hookedSrc !== src) { try { hookedSrc.disconnect(lp); } catch (e) {} }
+          hookedSrc = src;
+          audioState = 'on';
+          zeroRun = 0;
+        } catch (e) { failAudio('hook'); }
       }
 
       function detectSignedIn() {
@@ -261,6 +428,7 @@ struct YouTubePlayerView: UIViewRepresentable {
 
         enforce();
         report(false);
+        if (cur && !cur.paused) hookAudio(cur);
 
         var a = detectSignedIn();
         var as = String(a);
@@ -290,11 +458,26 @@ struct YouTubePlayerView: UIViewRepresentable {
         applyVolume();
       };
       window.__bvSetVolume = function(vol) { cfg.volume = vol; applyVolume(); };
-      window.__bvPlay = function() { tryPlay(); };
+      window.__bvPlay = function() {
+        want = true; contention = false; resumeTimes = [];
+        resumeAudio(); tryPlay();
+      };
       window.__bvPause = function() {
+        want = false;
         var v = cur || document.querySelector('video');
         if (v) { try { v.pause(); } catch (e) {} }
       };
+      window.__bvSetBackground = function(b) {
+        bg = !!b;
+        resumeAudio();
+        if (want && cur && cur.paused && !cur.ended) tryPlay();
+      };
+      // Keep trying while paused by the system (timers are throttled in background, still fire).
+      setInterval(function() {
+        if (hookedSrc) resumeAudio();
+        if (!want || contention || !cur || !cur.paused || cur.ended || !onTarget() || isAd()) return;
+        if (bg) { tryPlay(); } else { scheduleResume(false); }
+      }, 1000);
 
       setInterval(tick, 500);
       setInterval(function() { if (cur && !cur.paused) enforce(); }, 120);
@@ -304,7 +487,16 @@ struct YouTubePlayerView: UIViewRepresentable {
 
     // MARK: - Coordinator
 
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+    /// Breaks the WKUserContentController -> handler retain cycle.
+    final class WeakBridge: NSObject, WKScriptMessageHandler {
+        weak var target: WKScriptMessageHandler?
+        init(_ t: WKScriptMessageHandler) { target = t }
+        func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+            target?.userContentController(c, didReceive: message)
+        }
+    }
+
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, YouTubeController {
         var parent: YouTubePlayerView
         weak var webView: WKWebView?
         var ready = false
@@ -325,7 +517,30 @@ struct YouTubePlayerView: UIViewRepresentable {
             ready = false
             lastVolume = -1
             lastPlaying = nil
-            web.load(URLRequest(url: YouTubeWeb.watchURL(id: parent.videoId)))
+            let url = YouTubeWeb.watchURL(id: parent.videoId)
+            YouTubeWeb.syncCookies(into: web.configuration.websiteDataStore) { [weak web] in
+                web?.load(URLRequest(url: url))
+            }
+        }
+
+        // MARK: YouTubeController (direct path, works without a SwiftUI refresh)
+
+        func jsPlay() {
+            guard ready, let web = webView else { return }
+            lastPlaying = true
+            commandUntil = Date().addingTimeInterval(2)
+            web.evaluateJavaScript("window.__bvPlay && window.__bvPlay();", completionHandler: nil)
+        }
+
+        func jsPause() {
+            guard ready, let web = webView else { return }
+            lastPlaying = false
+            commandUntil = Date().addingTimeInterval(2)
+            web.evaluateJavaScript("window.__bvPause && window.__bvPause();", completionHandler: nil)
+        }
+
+        func setBackground(_ bg: Bool) {
+            webView?.evaluateJavaScript("window.__bvSetBackground && window.__bvSetBackground(\(bg ? "true" : "false"));", completionHandler: nil)
         }
 
         func pushConfig(in web: WKWebView, seek: Bool) {
@@ -361,6 +576,11 @@ struct YouTubePlayerView: UIViewRepresentable {
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+            if type == "lvl" {
+                // Hot path (~40/s): no dispatch, no SwiftUI publish.
+                if let v = body["v"] as? Double { parent.deck.feedYouTubeLevel(Float(v)) }
+                return
+            }
             DispatchQueue.main.async {
                 switch type {
                 case "ready":
@@ -369,6 +589,7 @@ struct YouTubePlayerView: UIViewRepresentable {
                     if let web = self.webView { self.syncTransport(in: web) }
                     self.parent.onReady?()
                 case "state":
+                    if let t = body["t"] as? Double { self.parent.deck.lastYouTubeTime = t }
                     let playing = (body["playing"] as? Bool) ?? false
                     if playing != self.parent.isPlaying && Date() < self.commandUntil { return }
                     self.lastPlaying = playing
@@ -382,6 +603,21 @@ struct YouTubePlayerView: UIViewRepresentable {
                     self.parent.onProblem?(YouTubeWeb.signInMessage)
                 case "novideo":
                     self.parent.onProblem?(YouTubeWeb.noVideoMessage)
+                case "analyser":
+                    let deck = self.parent.deck
+                    if (body["ok"] as? Bool) == true {
+                        deck.ytAnalyserOK = true
+                    } else {
+                        deck.ytAnalyserOK = false
+                        if (body["hooked"] as? Bool) == true {
+                            // Web Audio was attached but heard nothing: reload the page without it,
+                            // so the sound is untouched; vibration falls back to the tempo pulse.
+                            deck.ytAnalyseBroken = true
+                            deck.reloadYouTubePlayer(keepPosition: true)
+                        }
+                    }
+                case "contention":
+                    self.parent.onProblem?(YouTubeWeb.contentionMessage)
                 default:
                     break
                 }

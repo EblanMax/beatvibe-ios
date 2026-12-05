@@ -2,6 +2,14 @@ import Foundation
 import AVFoundation
 import Combine
 
+/// Implemented by the YouTube page coordinator so play/pause work even when SwiftUI
+/// does not refresh (background, lock screen).
+protocol YouTubeController: AnyObject {
+    func jsPlay()
+    func jsPause()
+    func setBackground(_ bg: Bool)
+}
+
 enum DeckSource {
     case none
     case local
@@ -39,6 +47,19 @@ final class Deck: ObservableObject, Identifiable {
     @Published var youtubeSignedIn: Bool? = nil
     /// iOS WebKit ignores <video>.volume; false once we detect that
     @Published var youtubeVolumeSupported: Bool = true
+
+    /// nil = unknown, true = Web Audio analyser hears the video, false = tempo mode
+    @Published var ytAnalyserOK: Bool? = nil
+    /// Set when the analyser was silent: page is reloaded without Web Audio.
+    var ytAnalyseBroken = false
+    weak var ytController: YouTubeController?
+    /// One-shot resume position for the next page load (seconds)
+    var resumeAt: Double = 0
+    var lastYouTubeTime: Double = 0
+    /// Linear amplitude (0...1) of the local file, for beat detection
+    var amp: Float = 0
+    private var ytPeak: Float = 0
+    private var ytLastLevelAt = Date.distantPast
 
     private var localPlayer: AVAudioPlayer?
     private var abTimer: Timer?
@@ -128,13 +149,19 @@ final class Deck: ObservableObject, Identifiable {
         errorMessage = nil
         youtubeSignedIn = nil
         youtubeVolumeSupported = true
+        ytAnalyserOK = nil
+        ytAnalyseBroken = false
+        resumeAt = 0
+        lastYouTubeTime = 0
         youtubeReloadToken &+= 1
         isPlaying = true
     }
 
-    func reloadYouTubePlayer() {
+    func reloadYouTubePlayer(keepPosition: Bool = false) {
         guard source == .youtube, youtubeId != nil else { return }
+        if keepPosition && lastYouTubeTime > 1 { resumeAt = lastYouTubeTime }
         errorMessage = nil
+        ytAnalyserOK = nil
         youtubeReloadToken &+= 1
         isPlaying = true
     }
@@ -146,13 +173,15 @@ final class Deck: ObservableObject, Identifiable {
         switch source {
         case .local:
             guard let p = localPlayer else { return }
-            try? AVAudioSession.sharedInstance().setActive(true)
+            BeatEngine.activateSession()
             seekToStartIfNeeded()
             p.play()
             isPlaying = true
             startABTimer()
         case .youtube:
+            BeatEngine.activateSession()
             isPlaying = true
+            ytController?.jsPlay()
         case .none:
             errorMessage = "Сначала выбери файл или вставь ссылку"
         }
@@ -168,6 +197,7 @@ final class Deck: ObservableObject, Identifiable {
             abTimer?.invalidate()
         case .youtube:
             isPlaying = false
+            ytController?.jsPause()
         case .none:
             isPlaying = false
         }
@@ -194,14 +224,35 @@ final class Deck: ObservableObject, Identifiable {
 
     func updateMeters() {
         guard source == .local, let p = localPlayer, p.isPlaying else {
-            if level != 0 { level = 0; meterCallback?(0) }
+            amp = 0
+            if level != 0 && source == .local { level = 0; meterCallback?(0) }
             return
         }
+        if !p.isMeteringEnabled { p.isMeteringEnabled = true }
         p.updateMeters()
-        let db = p.averagePower(forChannel: 0)
+        var db = p.averagePower(forChannel: 0)
+        if p.numberOfChannels > 1 { db = max(db, p.averagePower(forChannel: 1)) }
+        amp = powf(10, db / 20)
         let lin = max(0, min(1, (db + 50) / 50))
-        level = lin
+        if abs(lin - level) > 0.02 { level = lin }
         meterCallback?(lin)
+    }
+
+    // MARK: - YouTube levels (from Web Audio in the page)
+
+    func feedYouTubeLevel(_ v: Float) {
+        ytPeak = max(ytPeak, v)
+        ytLastLevelAt = Date()
+    }
+
+    func ytLevelFresh(_ now: Date) -> Bool {
+        source == .youtube && ytAnalyserOK == true && now.timeIntervalSince(ytLastLevelAt) < 1.5
+    }
+
+    func takeYouTubePeak() -> Float {
+        let p = ytPeak
+        ytPeak = 0
+        return p
     }
 
     // MARK: - Internals
