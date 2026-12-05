@@ -460,5 +460,13 @@ struct YouTubePlayerView: UIViewRepresentable {
             let target = url.flatMap { YouTubeWeb.isHTTPURL($0) ? $0 : nil } ?? YouTubeWeb.signInURL
             parent.onOpenURL?(target)
         }
+
+        static func intValue(_ any: Any?) -> Int? {
+            if let i = any as? Int { return i }
+            if let n = any as? NSNumber { return n.intValue }
+            if let s = any as? String { return Int(s) }
+            if let d = any as? Double { return Int(d) }
+            return nil
+        }
     }
 }
