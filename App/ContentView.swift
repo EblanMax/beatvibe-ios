@@ -2,55 +2,184 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @StateObject private var player = Player()
-    @State private var picking = false
+    @StateObject private var engine = BeatEngine()
+    @State private var pickingDeck: Int? = nil
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.08, green: 0.02, blue: 0.2), .black], startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-            VStack(spacing: 24) {
-                Text("BeatVibe").font(.largeTitle.bold()).foregroundColor(.white)
+            LinearGradient(
+                colors: [Color(red: 0.08, green: 0.02, blue: 0.2), .black],
+                startPoint: .top, endPoint: .bottom
+            ).ignoresSafeArea()
 
-                ZStack {
-                    Circle()
-                        .fill(Color.purple.opacity(0.35))
-                        .frame(width: 220, height: 220)
-                        .scaleEffect(1 + CGFloat(player.level) * 0.35)
-                        .animation(.easeOut(duration: 0.08), value: player.level)
-                    Circle().fill(Color.purple).frame(width: 150, height: 150)
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 48)).foregroundColor(.white)
+            ScrollView {
+                VStack(spacing: 18) {
+                    Text("BeatVibe")
+                        .font(.largeTitle.bold())
+                        .foregroundColor(.white)
+
+                    // Pulse orb from local meters
+                    ZStack {
+                        Circle()
+                            .fill(Color.purple.opacity(0.35))
+                            .frame(width: 120, height: 120)
+                            .scaleEffect(1 + CGFloat(engine.pulse) * 0.4)
+                            .animation(.easeOut(duration: 0.08), value: engine.pulse)
+                        Circle().fill(Color.purple).frame(width: 72, height: 72)
+                        Image(systemName: (engine.deck1.isPlaying || engine.deck2.isPlaying) ? "waveform" : "music.note")
+                            .font(.system(size: 28)).foregroundColor(.white)
+                    }
+                    .padding(.bottom, 4)
+
+                    DeckCard(deck: engine.deck1, onPickFile: { pickingDeck = 1 })
+                    DeckCard(deck: engine.deck2, onPickFile: { pickingDeck = 2 })
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Вибрация (только локальные файлы)")
+                            .font(.headline).foregroundColor(.white)
+                        Toggle("Вибрация в такт", isOn: $engine.vibrateOn)
+                        HStack {
+                            Text("Чувствительность").frame(width: 130, alignment: .leading)
+                            Slider(value: $engine.sensitivity, in: 0...1)
+                        }
+                        Text("YouTube не даёт уровень звука приложениям — вибрация в такт работает для файлов с телефона.")
+                            .font(.caption2).foregroundColor(.white.opacity(0.55))
+                    }
+                    .foregroundColor(.white)
+                    .padding()
+                    .background(Color.white.opacity(0.1))
+                    .cornerRadius(16)
+
+                    Spacer(minLength: 24)
                 }
-                .frame(height: 280)
-                .onTapGesture { player.toggle() }
-
-                Text(player.fileName)
-                    .foregroundColor(.white.opacity(0.8))
-                    .lineLimit(2).multilineTextAlignment(.center)
-
-                Button { picking = true } label: {
-                    Label("Выбрать свой звук", systemImage: "music.note.list")
-                        .frame(maxWidth: .infinity).padding()
-                        .background(Color.white).foregroundColor(.black).cornerRadius(14)
-                }
-
-                VStack(spacing: 10) {
-                    Toggle("Вибрация в такт", isOn: $player.vibrateOn)
-                    Toggle("Повтор", isOn: Binding(get: { player.loop }, set: { player.setLoop($0) }))
-                    HStack { Text("Чувствительность").frame(width: 130, alignment: .leading); Slider(value: $player.sensitivity, in: 0...1) }
-                    HStack { Text("Громкость").frame(width: 130, alignment: .leading); Slider(value: $player.volume, in: 0...1) }
-                }
-                .foregroundColor(.white)
-                .padding().background(Color.white.opacity(0.1)).cornerRadius(16)
-
-                Spacer()
+                .padding(16)
             }
-            .padding(20)
         }
         .preferredColorScheme(.dark)
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .movie]) { result in
-            if case .success(let url) = result { player.load(url: url) }
+        .fileImporter(
+            isPresented: Binding(
+                get: { pickingDeck != nil },
+                set: { if !$0 { pickingDeck = nil } }
+            ),
+            allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .movie]
+        ) { result in
+            let deckId = pickingDeck
+            pickingDeck = nil
+            guard case .success(let url) = result, let deckId else { return }
+            if deckId == 1 { engine.deck1.loadLocal(url: url) }
+            else { engine.deck2.loadLocal(url: url) }
+        }
+    }
+}
+
+struct DeckCard: View {
+    @ObservedObject var deck: Deck
+    var onPickFile: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(deck.title).font(.title3.bold())
+                Spacer()
+                Text(sourceLabel)
+                    .font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.white.opacity(0.15)).cornerRadius(8)
+            }
+
+            Text(deck.fileName)
+                .font(.subheadline)
+                .foregroundColor(.white.opacity(0.85))
+                .lineLimit(2)
+
+            if let err = deck.errorMessage {
+                Text(err).font(.caption).foregroundColor(.orange)
+            }
+
+            // YouTube URL
+            HStack(spacing: 8) {
+                TextField("Ссылка YouTube", text: $deck.youtubeURLText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(10)
+                    .background(Color.black.opacity(0.35))
+                    .cornerRadius(10)
+                Button("Открыть") { deck.loadYouTube() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+            }
+
+            if let id = deck.youtubeId, deck.source == .youtube {
+                YouTubePlayerView(
+                    videoId: id,
+                    start: deck.youtubeStartInt,
+                    end: deck.youtubeEndInt,
+                    loop: deck.appliedLoop,
+                    volume: deck.volume,
+                    isPlaying: $deck.isPlaying
+                )
+                .frame(height: 180)
+                .cornerRadius(12)
+                .id("yt-\(id)-\(deck.youtubeReloadToken)")
+            }
+
+            HStack(spacing: 10) {
+                Button(action: onPickFile) {
+                    Label("Файл", systemImage: "folder")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button(action: { deck.toggle() }) {
+                    Label(deck.isPlaying ? "Пауза" : "Играть",
+                          systemImage: deck.isPlaying ? "pause.fill" : "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+            }
+
+            Toggle("Повтор отрывка", isOn: $deck.loop)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Начало (сек или м:сс)").font(.caption2).foregroundColor(.white.opacity(0.6))
+                    TextField("0 или 0:15", text: $deck.startText)
+                        .keyboardType(.numbersAndPunctuation)
+                        .padding(8)
+                        .background(Color.black.opacity(0.35))
+                        .cornerRadius(8)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Конец (пусто = до конца)").font(.caption2).foregroundColor(.white.opacity(0.6))
+                    TextField("1:30", text: $deck.endText)
+                        .keyboardType(.numbersAndPunctuation)
+                        .padding(8)
+                        .background(Color.black.opacity(0.35))
+                        .cornerRadius(8)
+                }
+            }
+
+            Button("Применить отрывок") { deck.applyLoopAndRange() }
+                .font(.footnote)
+                .frame(maxWidth: .infinity)
+
+            HStack {
+                Text("Громкость").frame(width: 90, alignment: .leading)
+                Slider(value: $deck.volume, in: 0...1)
+            }
+        }
+        .foregroundColor(.white)
+        .padding(14)
+        .background(Color.white.opacity(0.1))
+        .cornerRadius(16)
+    }
+
+    private var sourceLabel: String {
+        switch deck.source {
+        case .none: return "пусто"
+        case .local: return "файл"
+        case .youtube: return "YouTube"
         }
     }
 }
