@@ -12,14 +12,16 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.eblanmax.beatvibe
         PRODUCT_NAME: BeatVibe
-        MARKETING_VERSION: "1.1.1"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "4"
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
     info:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: BeatVibe
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UIBackgroundModes: [audio]
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

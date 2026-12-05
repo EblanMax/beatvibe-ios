@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var engine = BeatEngine()
     @State private var pickingDeck: Int? = nil
+    @State private var signIn: SignInPage? = nil
 
     var body: some View {
         ZStack {
@@ -18,7 +19,6 @@ struct ContentView: View {
                         .font(.largeTitle.bold())
                         .foregroundColor(.white)
 
-                    // Pulse orb from local meters
                     ZStack {
                         Circle()
                             .fill(Color.purple.opacity(0.35))
@@ -31,15 +31,25 @@ struct ContentView: View {
                     }
                     .padding(.bottom, 4)
 
-                    DeckCard(deck: engine.deck1, onPickFile: { pickingDeck = 1 })
-                    DeckCard(deck: engine.deck2, onPickFile: { pickingDeck = 2 })
+                    DeckCard(
+                        deck: engine.deck1,
+                        onPickFile: { pickingDeck = 1 },
+                        onSignIn: { signIn = SignInPage(url: $0) }
+                    )
+                    DeckCard(
+                        deck: engine.deck2,
+                        onPickFile: { pickingDeck = 2 },
+                        onSignIn: { signIn = SignInPage(url: $0) }
+                    )
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Вибрация (только локальные файлы)")
                             .font(.headline).foregroundColor(.white)
                         Toggle("Вибрация в такт", isOn: $engine.vibrateOn)
                         HStack {
-                            Text("Чувствительность").frame(width: 130, alignment: .leading)
+                            Text("Чувствительность")
+                                .lineLimit(1)
+                                .fixedSize()
                             Slider(value: $engine.sensitivity, in: 0...1)
                         }
                         Text("YouTube не даёт уровень звука приложениям — вибрация в такт работает для файлов с телефона.")
@@ -69,12 +79,20 @@ struct ContentView: View {
             if deckId == 1 { engine.deck1.loadLocal(url: url) }
             else { engine.deck2.loadLocal(url: url) }
         }
+        .sheet(item: $signIn) { page in
+            YouTubeSignInSheet(url: page.url) {
+                signIn = nil
+                engine.deck1.reloadYouTubePlayer()
+                engine.deck2.reloadYouTubePlayer()
+            }
+        }
     }
 }
 
 struct DeckCard: View {
     @ObservedObject var deck: Deck
     var onPickFile: () -> Void
+    var onSignIn: (URL) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -93,9 +111,9 @@ struct DeckCard: View {
 
             if let err = deck.errorMessage {
                 Text(err).font(.caption).foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            // YouTube URL
             HStack(spacing: 8) {
                 TextField("Ссылка YouTube", text: $deck.youtubeURLText)
                     .textInputAutocapitalization(.never)
@@ -117,20 +135,40 @@ struct DeckCard: View {
                     loop: deck.appliedLoop,
                     volume: deck.volume,
                     isPlaying: $deck.isPlaying,
-                    onReady: { deck.errorMessage = nil },
+                    onReady: {
+                        if deck.errorMessage != YouTubeWeb.signInMessage {
+                            deck.errorMessage = nil
+                        }
+                    },
                     onError: { _, message in
                         deck.errorMessage = message
+                        if message == YouTubeWeb.signInMessage { return }
+                        deck.isPlaying = false
+                    },
+                    onOpenURL: { onSignIn($0) },
+                    onSignInRequired: {
+                        deck.errorMessage = YouTubeWeb.signInMessage
                         deck.isPlaying = false
                     }
                 )
                 .frame(height: 180)
                 .cornerRadius(12)
                 .id("yt-\(id)-\(deck.youtubeReloadToken)")
+
+                Button {
+                    onSignIn(YouTubeWeb.signInURL)
+                } label: {
+                    Label("Войти в YouTube", systemImage: "person.crop.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
             }
 
             HStack(spacing: 10) {
                 Button(action: onPickFile) {
                     Label("Файл", systemImage: "folder")
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -138,6 +176,7 @@ struct DeckCard: View {
                 Button(action: { deck.toggle() }) {
                     Label(deck.isPlaying ? "Пауза" : "Играть",
                           systemImage: deck.isPlaying ? "pause.fill" : "play.fill")
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -169,8 +208,10 @@ struct DeckCard: View {
                 .font(.footnote)
                 .frame(maxWidth: .infinity)
 
-            HStack {
-                Text("Громкость").frame(width: 90, alignment: .leading)
+            HStack(alignment: .center, spacing: 10) {
+                Text("Громкость")
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Slider(value: $deck.volume, in: 0...1)
             }
         }

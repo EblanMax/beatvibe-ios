@@ -2,11 +2,7 @@ import SwiftUI
 import WebKit
 
 /// Official YouTube IFrame / embed player in WKWebView. No stream ripping.
-/// Sends a real https embedder origin + Referer so YouTube does not return 152-4.
 struct YouTubePlayerView: UIViewRepresentable {
-    static let embedOrigin = "https://com.eblanmax.beatvibe"
-    static let embedOriginURL = URL(string: embedOrigin)!
-
     let videoId: String
     let start: Int
     let end: Int?
@@ -16,26 +12,25 @@ struct YouTubePlayerView: UIViewRepresentable {
     var onReady: (() -> Void)? = nil
     var onState: ((Int) -> Void)? = nil
     var onError: ((Int, String) -> Void)? = nil
+    var onOpenURL: ((URL) -> Void)? = nil
+    var onSignInRequired: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.allowsAirPlayForMediaPlayback = true
+        let config = YouTubeWeb.makeConfiguration()
         config.userContentController.add(context.coordinator, name: "ytBridge")
         config.userContentController.addUserScript(WKUserScript(
-            source: Self.embedHookScript,
+            source: Self.pageScript,
             injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
+            forMainFrameOnly: false
         ))
 
         let web = WKWebView(frame: .zero, configuration: config)
+        YouTubeWeb.applyCommonSettings(to: web)
         web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
         web.scrollView.isScrollEnabled = false
-        web.isOpaque = false
-        web.backgroundColor = .black
         context.coordinator.webView = web
         context.coordinator.loadInitial(in: web)
         return web
@@ -55,18 +50,7 @@ struct YouTubePlayerView: UIViewRepresentable {
             return
         }
 
-        if c.ready {
-            let vol = Int((volume * 100).rounded())
-            if c.lastVolume != vol {
-                c.lastVolume = vol
-                web.evaluateJavaScript("window._ytSetVolume && window._ytSetVolume(\(vol));", completionHandler: nil)
-            }
-            if c.lastPlaying != isPlaying {
-                c.lastPlaying = isPlaying
-                let cmd = isPlaying ? "window._ytPlay && window._ytPlay();" : "window._ytPause && window._ytPause();"
-                web.evaluateJavaScript(cmd, completionHandler: nil)
-            }
-        }
+        c.syncTransport(in: web)
     }
 
     static func errorMessage(for code: Int) -> String {
@@ -78,15 +62,15 @@ struct YouTubePlayerView: UIViewRepresentable {
         case 100:
             return "Видео не найдено или недоступно"
         case 101, 150:
-            return "Владелец запретил встраивание этого видео"
+            return YouTubeWeb.ownerBlockedMessage
         case 152, 153:
-            return "YouTube отклонил встроенный плеер. Попробуй другую ссылку или файл с телефона."
+            return "YouTube отклонил встроенный плеер. Попробуй войти в YouTube или выбрать файл с телефона."
         default:
             return "Не удалось воспроизвести видео (код \(code))"
         }
     }
 
-    /// Primary: official /embed URL with Referer + Origin so YouTube sees a valid embedder.
+    /// Fallback: official /embed URL so YouTube cookies are first-party after sign-in.
     static func embedRequest(id: String, start: Int, end: Int?, loop: Bool) -> URLRequest {
         var items: [URLQueryItem] = [
             URLQueryItem(name: "enablejsapi", value: "1"),
@@ -96,8 +80,8 @@ struct YouTubePlayerView: UIViewRepresentable {
             URLQueryItem(name: "modestbranding", value: "1"),
             URLQueryItem(name: "rel", value: "0"),
             URLQueryItem(name: "fs", value: "0"),
-            URLQueryItem(name: "origin", value: embedOrigin),
-            URLQueryItem(name: "widget_referrer", value: embedOrigin),
+            URLQueryItem(name: "origin", value: YouTubeWeb.embedOrigin),
+            URLQueryItem(name: "widget_referrer", value: YouTubeWeb.embedOrigin),
             URLQueryItem(name: "start", value: String(start))
         ]
         if let e = end, e > start {
@@ -113,12 +97,12 @@ struct YouTubePlayerView: UIViewRepresentable {
         comps.path = "/embed/\(id)"
         comps.queryItems = items
         var request = URLRequest(url: comps.url!)
-        request.setValue(embedOrigin, forHTTPHeaderField: "Referer")
-        request.setValue(embedOrigin, forHTTPHeaderField: "Origin")
+        request.setValue(YouTubeWeb.embedOrigin, forHTTPHeaderField: "Referer")
+        request.setValue(YouTubeWeb.embedOrigin, forHTTPHeaderField: "Origin")
         return request
     }
 
-    /// Fallback: IFrame API HTML identified with the same https origin.
+    /// Primary: IFrame API HTML with a real https origin, so play/pause/seek work via JS.
     static func html(id: String, start: Int, end: Int?, loop: Bool) -> String {
         let endJS: String
         if let e = end, e > start {
@@ -128,7 +112,7 @@ struct YouTubePlayerView: UIViewRepresentable {
         }
         let loopFlag = loop ? "1" : "0"
         let playlist = loop ? ", playlist: '\(id)'" : ""
-        let origin = embedOrigin
+        let origin = YouTubeWeb.embedOrigin
         return """
         <!DOCTYPE html><html><head>
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
@@ -143,6 +127,9 @@ struct YouTubePlayerView: UIViewRepresentable {
           tag.src = "https://www.youtube.com/iframe_api";
           document.head.appendChild(tag);
           var player;
+          function post(obj) {
+            try { window.webkit.messageHandlers.ytBridge.postMessage(obj); } catch (e) {}
+          }
           function onYouTubeIframeAPIReady() {
             player = new YT.Player('player', {
               height: '100%', width: '100%',
@@ -162,15 +149,9 @@ struct YouTubePlayerView: UIViewRepresentable {
                 \(playlist)
               },
               events: {
-                onReady: function(e) {
-                  window.webkit.messageHandlers.ytBridge.postMessage({type:'ready'});
-                },
-                onStateChange: function(e) {
-                  window.webkit.messageHandlers.ytBridge.postMessage({type:'state', state: e.data});
-                },
-                onError: function(e) {
-                  window.webkit.messageHandlers.ytBridge.postMessage({type:'error', code: e.data});
-                }
+                onReady: function(e) { post({type:'ready'}); },
+                onStateChange: function(e) { post({type:'state', state: e.data}); },
+                onError: function(e) { post({type:'error', code: e.data}); }
               }
             });
           }
@@ -178,26 +159,56 @@ struct YouTubePlayerView: UIViewRepresentable {
           window._ytPause = function(){ if(player && player.pauseVideo) player.pauseVideo(); };
           window._ytSetVolume = function(v){ if(player && player.setVolume) player.setVolume(v); };
           window._ytSeek = function(s){ if(player && player.seekTo) player.seekTo(s, true); };
+          window._ytLoad = function(id, start, end) {
+            if (!player || !player.loadVideoById) return;
+            var o = {videoId: id, startSeconds: start || 0};
+            if (end && end > start) o.endSeconds = end;
+            player.loadVideoById(o);
+          };
         </script>
         </body></html>
         """
     }
 
-    /// Hooks YouTube's official embed page player (when we load /embed directly).
-    static let embedHookScript = """
+    /// Runs on YouTube documents: hooks the official player API and classifies sign-in / bot walls.
+    static let pageScript = """
     (function() {
-      if (location.hostname.indexOf('youtube') === -1) return;
+      if (location.hostname.indexOf('youtube') === -1 && location.hostname.indexOf('google') === -1) return;
       function post(obj) {
         try { window.webkit.messageHandlers.ytBridge.postMessage(obj); } catch (e) {}
       }
-      function scanEmbedError() {
-        if (window._ytErrorPosted) return;
-        var t = (document.body && (document.body.innerText || document.body.textContent)) || '';
-        var m = t.match(/\\b(152|153|150|101|100)\\s*[-–]\\s*\\d+\\b/) || t.match(/Код ошибки:\\s*(\\d+)/i) || t.match(/Error code:\\s*(\\d+)/i);
+      function pageText() {
+        return (document.body && (document.body.innerText || document.body.textContent)) || '';
+      }
+      function isSignInWall() {
+        var t = pageText();
+        if (!t) return false;
+        var low = t.toLowerCase();
+        if (t.indexOf('не бот') !== -1) return true;
+        if (low.indexOf('not a bot') !== -1) return true;
+        if (low.indexOf('sign in to confirm') !== -1) return true;
+        if (t.indexOf('Войдите в аккаунт') !== -1) return true;
+        if (t.indexOf('чтобы подтвердить') !== -1) return true;
+        if (low.indexOf('confirm you') !== -1 && low.indexOf('bot') !== -1) return true;
+        return false;
+      }
+      function scan() {
+        if (isSignInWall()) {
+          if (!window._ytSignInPosted) {
+            window._ytSignInPosted = true;
+            post({type:'signin'});
+          }
+          return true;
+        }
+        if (window._ytErrorPosted) return false;
+        var t = pageText();
+        var m = t.match(/Код ошибки:\\s*(\\d+)/i) || t.match(/Error code:\\s*(\\d+)/i) || t.match(/\\b(152|153)\\s*[-–]\\s*\\d+\\b/);
         if (m) {
           window._ytErrorPosted = true;
           post({type:'error', code: parseInt(m[1], 10)});
+          return true;
         }
+        return false;
       }
       function attach(p) {
         if (!p || window._ytAttached) return false;
@@ -207,6 +218,18 @@ struct YouTubePlayerView: UIViewRepresentable {
         window._ytPause = function(){ try { p.pauseVideo(); } catch(e){} };
         window._ytSetVolume = function(v){ try { p.setVolume(v); } catch(e){} };
         window._ytSeek = function(s){ try { p.seekTo(s, true); } catch(e){} };
+        window._ytLoad = function(id, start, end) {
+          try {
+            if (p.loadVideoById) {
+              var o = {videoId: id, startSeconds: start || 0};
+              if (end && end > start) o.endSeconds = end;
+              p.loadVideoById(o);
+            } else if (p.seekTo) {
+              p.seekTo(start || 0, true);
+              p.playVideo();
+            }
+          } catch(e) {}
+        };
         try {
           p.addEventListener('onStateChange', function(s) {
             var state = (typeof s === 'number') ? s : (s && s.data);
@@ -220,28 +243,28 @@ struct YouTubePlayerView: UIViewRepresentable {
         post({type:'ready'});
         return true;
       }
-      function find() {
-        scanEmbedError();
+      function tick() {
+        if (scan()) return true;
         var p = document.getElementById('movie_player');
         if (p && attach(p)) return true;
         return false;
       }
-      if (!find()) {
+      if (!tick()) {
         var n = 0;
         var t = setInterval(function() {
           n++;
-          if (find() || n > 80) clearInterval(t);
+          if (tick() || n > 80) clearInterval(t);
         }, 200);
       }
     })();
     """
 
     enum LoadMode {
-        case embedRequest
         case iframeHTML
+        case embedRequest
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         var parent: YouTubePlayerView
         weak var webView: WKWebView?
         var ready = false
@@ -251,8 +274,9 @@ struct YouTubePlayerView: UIViewRepresentable {
         var loadedLoop = false
         var lastVolume = -1
         var lastPlaying: Bool? = nil
-        var mode: LoadMode = .embedRequest
+        var mode: LoadMode = .iframeHTML
         var didFallback = false
+        var reportedSignIn = false
 
         init(_ parent: YouTubePlayerView) {
             self.parent = parent
@@ -271,55 +295,78 @@ struct YouTubePlayerView: UIViewRepresentable {
             lastVolume = -1
             lastPlaying = nil
             didFallback = false
-            mode = .embedRequest
+            reportedSignIn = false
+            mode = .iframeHTML
         }
 
         func loadInitial(in web: WKWebView) {
-            mode = .embedRequest
+            mode = .iframeHTML
             didFallback = false
             ready = false
             lastVolume = -1
             lastPlaying = nil
-            web.load(YouTubePlayerView.embedRequest(
+            reportedSignIn = false
+            web.loadHTMLString(
+                YouTubePlayerView.html(id: loadedId, start: loadedStart, end: loadedEnd, loop: loadedLoop),
+                baseURL: YouTubeWeb.embedOriginURL
+            )
+        }
+
+        /// After a 152-style embed error, or to classify a 101/150, load /embed as first-party YouTube.
+        func fallbackToEmbed() {
+            guard !didFallback else { return }
+            didFallback = true
+            mode = .embedRequest
+            ready = false
+            lastVolume = -1
+            lastPlaying = nil
+            webView?.load(YouTubePlayerView.embedRequest(
                 id: loadedId, start: loadedStart, end: loadedEnd, loop: loadedLoop
             ))
         }
 
-        func fallbackToHTML() {
-            guard !didFallback else { return }
-            didFallback = true
-            mode = .iframeHTML
-            ready = false
-            lastVolume = -1
-            lastPlaying = nil
-            webView?.loadHTMLString(
-                YouTubePlayerView.html(id: loadedId, start: loadedStart, end: loadedEnd, loop: loadedLoop),
-                baseURL: YouTubePlayerView.embedOriginURL
-            )
+        func syncTransport(in web: WKWebView) {
+            guard ready else { return }
+            let vol = Int((parent.volume * 100).rounded())
+            if lastVolume != vol {
+                lastVolume = vol
+                web.evaluateJavaScript("window._ytSetVolume && window._ytSetVolume(\(vol));", completionHandler: nil)
+            }
+            if lastPlaying != parent.isPlaying {
+                lastPlaying = parent.isPlaying
+                let cmd = parent.isPlaying
+                    ? "window._ytPlay && window._ytPlay();"
+                    : "window._ytPause && window._ytPause();"
+                web.evaluateJavaScript(cmd, completionHandler: nil)
+            }
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+            let bodyDict = message.body as? [String: Any]
+            let type: String
+            if let t = bodyDict?["type"] as? String {
+                type = t
+            } else if let t = message.body as? String {
+                type = t
+            } else {
+                return
+            }
             DispatchQueue.main.async {
                 switch type {
                 case "ready":
                     self.ready = true
-                    let vol = Int((self.parent.volume * 100).rounded())
-                    self.lastVolume = vol
-                    self.webView?.evaluateJavaScript("window._ytSetVolume && window._ytSetVolume(\(vol));", completionHandler: nil)
-                    if self.parent.isPlaying {
-                        self.lastPlaying = true
-                        self.webView?.evaluateJavaScript("window._ytPlay && window._ytPlay();", completionHandler: nil)
-                    }
+                    if let web = self.webView { self.syncTransport(in: web) }
                     self.parent.onReady?()
                 case "state":
-                    if let s = Self.intValue(body["state"]) {
+                    if let s = Self.intValue(bodyDict?["state"]) {
                         if s == 1 { self.parent.isPlaying = true; self.lastPlaying = true }
                         if s == 2 || s == 0 { self.parent.isPlaying = false; self.lastPlaying = false }
                         self.parent.onState?(s)
                     }
+                case "signin":
+                    self.handleSignInRequired()
                 case "error":
-                    let code = Self.intValue(body["code"]) ?? 0
+                    let code = Self.intValue(bodyDict?["code"]) ?? 0
                     self.handlePlayerError(code)
                 default:
                     break
@@ -327,27 +374,91 @@ struct YouTubePlayerView: UIViewRepresentable {
             }
         }
 
+        func handleSignInRequired() {
+            guard !reportedSignIn else { return }
+            reportedSignIn = true
+            parent.isPlaying = false
+            lastPlaying = false
+            parent.onSignInRequired?()
+            parent.onError?(0, YouTubeWeb.signInMessage)
+        }
+
         func handlePlayerError(_ code: Int) {
-            let retryable = (code == 150 || code == 152 || code == 153)
-            if retryable && mode == .embedRequest && !didFallback {
-                fallbackToHTML()
+            if reportedSignIn { return }
+
+            // Probe the page: a bot / sign-in wall must not be labeled as "owner blocked".
+            webView?.evaluateJavaScript(Self.signInCheckJS) { [weak self] result, _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if (result as? Bool) == true {
+                        self.handleSignInRequired()
+                        return
+                    }
+                    self.finishPlayerError(code)
+                }
+            }
+        }
+
+        func finishPlayerError(_ code: Int) {
+            if reportedSignIn { return }
+            let classifyFirst = (code == 101 || code == 150 || code == 152 || code == 153)
+            if classifyFirst && mode == .iframeHTML && !didFallback {
+                // Open /embed so we can read the page (and use first-party cookies after sign-in).
+                fallbackToEmbed()
                 return
             }
-            if retryable && mode == .iframeHTML && !didFallback {
-                // Should not happen (didFallback is set when entering HTML), but be safe.
+            if code == 152 || code == 153, mode == .iframeHTML, !didFallback {
+                fallbackToEmbed()
                 return
             }
             parent.isPlaying = false
             lastPlaying = false
-            parent.onError?(code, YouTubePlayerView.errorMessage(for: code))
+            if code == 101 || code == 150 {
+                parent.onError?(code, YouTubeWeb.ownerBlockedMessage)
+            } else {
+                parent.onError?(code, YouTubePlayerView.errorMessage(for: code))
+            }
         }
 
-        static func intValue(_ any: Any?) -> Int? {
-            if let i = any as? Int { return i }
-            if let n = any as? NSNumber { return n.intValue }
-            if let s = any as? String { return Int(s) }
-            if let d = any as? Double { return Int(d) }
+        static let signInCheckJS = """
+        (function(){
+          var t = (document.body && (document.body.innerText || document.body.textContent)) || '';
+          var low = t.toLowerCase();
+          return t.indexOf('не бот') !== -1 || low.indexOf('not a bot') !== -1
+            || low.indexOf('sign in to confirm') !== -1 || t.indexOf('Войдите в аккаунт') !== -1
+            || (low.indexOf('confirm you') !== -1 && low.indexOf('bot') !== -1);
+        })()
+        """
+
+        // MARK: - Navigation / popups
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            openExternal(navigationAction.request.url)
             return nil
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.allow)
+                return
+            }
+            let isPopup = navigationAction.targetFrame == nil
+            let isMainAuth = (navigationAction.targetFrame?.isMainFrame == true) && YouTubeWeb.isAccountOrSupportURL(url)
+            if isPopup || isMainAuth {
+                if url.absoluteString == "about:blank" && isPopup {
+                    openExternal(YouTubeWeb.signInURL)
+                } else if YouTubeWeb.isHTTPURL(url) {
+                    openExternal(url)
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func openExternal(_ url: URL?) {
+            let target = url.flatMap { YouTubeWeb.isHTTPURL($0) ? $0 : nil } ?? YouTubeWeb.signInURL
+            parent.onOpenURL?(target)
         }
     }
 }

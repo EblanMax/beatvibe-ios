@@ -124,6 +124,13 @@ final class Deck: ObservableObject, Identifiable {
         isPlaying = true
     }
 
+    func reloadYouTubePlayer() {
+        guard source == .youtube, youtubeId != nil else { return }
+        errorMessage = nil
+        youtubeReloadToken &+= 1
+        isPlaying = true
+    }
+
     // MARK: - Transport
 
     func play() {
